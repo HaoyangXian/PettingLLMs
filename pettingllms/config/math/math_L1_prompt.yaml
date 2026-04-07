@@ -72,6 +72,7 @@ training:
   validate_sample_num: 5
   sample_temperature: 1
   val_freq: 10
+  resample_freq: 3
   max_prompt_length: 4096
   max_response_length: 2048
   lora_rank: ${lora_rank}

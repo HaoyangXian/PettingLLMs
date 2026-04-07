@@ -35,7 +35,22 @@ def set_debug_engine(enabled: bool):
 
 
 class MultiAgentsExecutionEngine:
+    """
+    多智能体执行引擎。
+
+    负责在训练和验证阶段驱动多个LLM智能体与环境交互，
+    收集轨迹（trajectory）数据供PPO训练器使用。
+    支持两种执行模式：
+      - sequential（顺序）：智能体按 turn_order 依次行动
+      - parallel（并行）：所有智能体在同一回合同时发出LLM请求
+    支持两种 rollout 策略：
+      - generate_single_rollout：每个 rollout 独立完成
+      - generate_env_idx_rollout：同一环境的多条 rollout 共享"树形贪心"选择，
+        每轮选出奖励最高的分支继续展开
+    """
+
     def _load_config_parameters(self):
+        """从 config 中读取常用训练/交互参数，缺失时使用默认值。"""
         self.max_prompt_length = getattr(self.config.training, 'max_prompt_length', 1024)
         self.max_response_length = getattr(self.config.training, 'max_response_length', 1024)
         self.turn_order = self.config.multi_agent_interaction.turn_order
@@ -49,18 +64,18 @@ class MultiAgentsExecutionEngine:
     def __init__(
         self,
         config,
-        ppo_trainer_config_dict=None,
-        tokenizer_dict=None,
-        processor_dict=None,
-        server_address_dict=None,
-        agent_policy_mapping=None,
-        env_args=None,
+        ppo_trainer_config_dict=None,  # 各 policy 对应的 PPO Trainer 配置
+        tokenizer_dict=None,           # 各 policy 对应的 tokenizer
+        processor_dict=None,           # 多模态 processor（可选）
+        server_address_dict=None,      # vLLM 推理服务地址，支持单地址或列表（随机负载均衡）
+        agent_policy_mapping=None,     # agent_name -> policy_name 的映射
+        env_args=None,                 # 传给环境的额外参数
         max_workers=1000,
-        lora_differ_mode=False,
-        agent_lora_mapping=None,
-        use_lora_for_generation=False,
+        lora_differ_mode=False,        # 是否为不同 agent 使用不同 LoRA adapter
+        agent_lora_mapping=None,       # agent_name -> lora_id 的映射
+        use_lora_for_generation=False, # LoRA 训练完成后才置 True，推理时才挂载 LoRA
     ):
-        
+
         # Initialize timer for this engine
         self.timer = create_timer("MultiAgentsExecutionEngine")
         self.timer.start("Initializing MultiAgentsExecutionEngine")
@@ -145,12 +160,19 @@ class MultiAgentsExecutionEngine:
             print(f"RayDockerWorker is not available or invalid for env '{self.env_name}'. Skipping env workers initialization.")
         
 
-    def init_agents_and_envs(self,mode="train",step_idx=0):
+    def init_agents_and_envs(self, mode="train", step_idx=0):
+        """
+        在每个训练/验证 step 开始前调用，完成以下初始化：
+          1. 根据 mode（train/validate）确定 sample_num 和 gen_batch_size
+          2. 按 step_idx 确定当前 batch 使用哪些环境索引，实例化 env_batch
+          3. 为每条 rollout 创建对应的 agent 组（agent_groups_list）
+          4. 读取各 agent 的 enable_thinking / enable_multimodal 配置
+        """
         self.multi_logger = get_multi_logger(experiment_name=self.experiment_name)
         self.timer.checkpoint("Starting init_agents_and_envs")
-        self.mode=mode
-        self.success_rollout_idx_list_dict={}
-        self.success_ave_turn_dict={}
+        self.mode = mode
+        self.success_rollout_idx_list_dict = {}
+        self.success_ave_turn_dict = {}
         
         # Initialize enable_thinking mapping for each agent
         self.agent_enable_thinking = {}
@@ -223,15 +245,21 @@ class MultiAgentsExecutionEngine:
             
     async def generate_single_rollout(self, rollout_idx):
         """
-        Generate a single rollout, adapted for multi-agent interaction in the code testing environment.
-        
+        生成单条 rollout 的完整轨迹（适用于独立 rollout 模式）。
+
+        按 turn_order 依次（或并行）让各智能体与环境交互，直到 env.done 或达到 max_turns。
+        每一轮流程：
+          1. convert_prompt_to_dpr 将对话历史格式化为模型输入
+          2. llm_async_generate 向 vLLM 服务发出异步请求，得到 response
+          3. agent.step() 将 response 写入环境并执行动作
+          4. agent.calculate_reward() 计算奖励，写回 output_dpr
+          5. 将 DataProto 追加到 trajectory_per_task_dict
+
         Args:
-            env: Code testing environment instance
-            timing_raw: Timing record dictionary
-            meta_info: Meta information
-            
+            rollout_idx: 当前 rollout 的全局索引（用于定位 env 和 agent_group）
+
         Returns:
-            DataProto: DataProto object containing trajectory data
+            dict[policy_name -> DataProto]: 按 policy 分组的完整轨迹，供 PPO 训练器使用
         """
         trajectory_per_task_dict = {}
         env_idx = rollout_idx// self.sample_num
@@ -508,18 +536,24 @@ class MultiAgentsExecutionEngine:
             
 
         
-    async def generate_env_idx_rollout(self, env_idx, if_greedy=True,):
+    async def generate_env_idx_rollout(self, env_idx, if_greedy=True):
         """
-        Generate a single rollout, adapted for multi-agent interaction in the code testing environment.
-        
+        对同一个环境的多条 rollout 执行"树形展开"策略。
+
+        同一 env 对应 sample_num 条并行 rollout，每轮结束后通过贪心选择
+        （if_greedy=True 时取奖励最高的分支）将所有 rollout 的状态同步为最优分支的深拷贝，
+        再继续下一轮。这相当于在搜索树中沿最优路径剪枝（Best-of-N tree search）。
+
+        与 generate_single_rollout 的区别：
+          - 本方法每轮做 Best-of-N 选择并深拷贝同步状态（树形搜索）
+          - generate_single_rollout 各 rollout 完全独立，互不影响
+
         Args:
-            env: Code testing environment instance
-            timing_raw: Timing record dictionary
-            meta_info: Meta information
-            if_greedy: Whether to use greedy sampling (True: select best reward, False: select first)
-           
+            env_idx:    当前环境的索引（对应 env_rollout_mapping 中的 key）
+            if_greedy:  True 选奖励最高的分支，False 直接取第一条
+
         Returns:
-            DataProto: DataProto object containing trajectory data
+            dict[policy_name -> DataProto]: 按 policy 分组的完整轨迹，供 PPO 训练器使用
         """
         trajectory_per_task_dict = {}
         rollout_idx_list=self.env_rollout_mapping[env_idx]
@@ -611,6 +645,7 @@ class MultiAgentsExecutionEngine:
                         agent_config=agent_config,
                         sample_num=agent_sample_num,
                     )
+                    # logger.warning(f"llm_async_generate returned for rollout_idx={rollout_idx}, agent={agent_name} at turn_idx={turn_idx} with response: {response}")
                  
                 except Exception as e:
                     if _DEBUG_ENGINE:
@@ -705,7 +740,7 @@ class MultiAgentsExecutionEngine:
                 
                 # Execute all tasks concurrently and gather results
                 all_results_flat = await asyncio.gather(*all_tasks, return_exceptions=False)
-                all_agents_results = []
+                all_agents_results = []  # (agent_idx, agent_name, 所有平行sample的结果)
                 result_idx = 0
                 for agent_idx, agent_name in enumerate(self.turn_order):
                     response_results = all_results_flat[result_idx:result_idx + len(rollout_idx_list)]
@@ -723,7 +758,7 @@ class MultiAgentsExecutionEngine:
             
             # Process results for all agents (same logic for both parallel and sequential modes)
             for agent_idx, agent_name, response_results in all_agents_results:
-                for idx in range(len(rollout_idx_list)):
+                for idx in range(len(rollout_idx_list)):  # 遍历当前 agent 的所有平行 sample 结果
                     result = response_results[idx]
 
                     # Skip if agent skipped this turn (result is None)
@@ -796,6 +831,19 @@ class MultiAgentsExecutionEngine:
                                 output_dpr
                             ])
                 
+                # BUG: 树形剪枝在 for agent_idx... 循环内部逐 agent 执行，导致多 agent 场景下
+                # 只有 turn_order 中第一个 agent 的奖励真正决定分支选择，后续 agent 的奖励完全失效。
+                #
+                # 原因链：
+                #   1. agent 0 执行下方 argmax，选出最优分支 best_i
+                #   2. envs_list / agent_groups 被覆盖为 best_i 对应对象的 N 份深拷贝（全部相同）
+                #   3. agent 1 执行同样的逻辑时，agent_groups[idx][agent_idx] 对所有 idx 均是同一
+                #      agent_reward 值（来自 agent 0 所选分支），rollout_score_idx 全为常数
+                #   4. argmax([X, X, X, ...]) 恒返回 0，selected_env = envs_list[0]，
+                #      与 agent 0 剪枝后的状态完全相同，agent 1 的 argmax 形同虚设
+                #
+                # 正确做法应在所有 agent 完成当轮 step 后，基于联合奖励（如求和/加权）
+                # 在循环外部一次性选出最优分支。
                 rollout_score_idx = []
                 for idx in range(len(rollout_idx_list)):
                     result = response_results[idx]
@@ -806,7 +854,7 @@ class MultiAgentsExecutionEngine:
                     current_agent = agent_groups[idx][agent_idx]
                     agent_reward = current_agent.agent_reward if current_agent.agent_reward is not None else 0
                     rollout_score_idx.append(agent_reward)
-                
+
                 try:
                     if if_greedy:
                         best_i = int(np.argmax(np.asarray(rollout_score_idx)))
@@ -814,12 +862,14 @@ class MultiAgentsExecutionEngine:
                         best_i = 0
                 except Exception:
                     best_i = 0
-                
+
                 selected_env = envs_list[best_i]
                 selected_agent_group = agent_groups[best_i]
-                
+
                 task_done = selected_env.done
-                
+
+                # 将所有 rollout 的环境和 agent 状态同步为最优分支的深拷贝，
+                # 保证下一轮所有 rollout 从同一最佳起点继续展开（树形剪枝）
                 envs_list = [copy.deepcopy(selected_env) for _ in envs_list]
                 agent_groups = [copy.deepcopy(selected_agent_group) for _ in agent_groups]
                 
@@ -833,7 +883,25 @@ class MultiAgentsExecutionEngine:
 
 
     async def generate_multiple_rollouts_concurrent(self, env_idx_list, rollout_mode="tree"):
-        rollout_indices=[]
+        """
+        并发执行一个 batch 内所有环境的 rollout，是训练/验证的顶层调度入口。
+
+        根据 rollout_mode 选择底层策略：
+          - "tree"（训练默认）：每个 env_idx 调用 generate_env_idx_rollout，
+            在同一环境的多条 rollout 间做树形 Best-of-N 搜索
+          - 其他（验证或显式指定）：每条 rollout 独立调用 generate_single_rollout
+
+        所有任务以 asyncio.Task 形式并发提交，通过 asyncio.as_completed 流式聚合结果，
+        失败的 task 会记录错误日志并跳过（不中断其余 rollout）。
+
+        Args:
+            env_idx_list:  本次 batch 涉及的环境索引列表
+            rollout_mode:  "tree" 使用树形搜索，其他值退化为独立 rollout
+
+        Returns:
+            dict[policy_name -> DataProto]: 聚合后的全 batch 轨迹，供 PPO 训练器消费
+        """
+        rollout_indices = []
         for env_idx in env_idx_list:
             rollout_indices.extend(self.env_rollout_mapping[env_idx])
         concurrent_timer = create_timer("ConcurrentRollouts")

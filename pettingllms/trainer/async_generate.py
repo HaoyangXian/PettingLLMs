@@ -44,6 +44,8 @@ _semaphore_lock = None
 
 _DEBUG_API_CALLS = False
 
+logger = logging.getLogger(__name__)
+
 
 def set_debug_api_calls(enabled: bool):
     """Enable or disable debug output for API calls"""
