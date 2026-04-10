@@ -32,7 +32,7 @@ python3 -m pettingllms.trainer.train --config-path ../config/math --config-name 
     $model_0_resource \
     base_models.policy_0.path="/data/wyt/codes/models/Qwen3-4B"\
     training.experiment_name=math_4B_prompt\
-    $model_0_config_path.trainer.experiment_name=math_4B_prompt_base_save_every_5steps\
+    $model_0_config_path.trainer.experiment_name=math_4B_prompt\
     training.total_training_steps=200\
     training.train_batch_size=32\
     training.train_sample_num=8\
