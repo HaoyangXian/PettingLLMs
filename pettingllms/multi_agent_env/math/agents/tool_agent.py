@@ -116,6 +116,7 @@ class ToolAgent(Agent):
             if code_execution_output is None:
                 self.agent_reward = -1
                 return
+            # print(f"[Tool Agent] Extracted answer: {code_execution_output}, Ground truth answer: {ground_truth_answer}")
             is_correct = verify(parse(code_execution_output), parse(ground_truth_answer))
             if is_correct:
                 self.success = True
@@ -126,6 +127,7 @@ class ToolAgent(Agent):
                 self.agent_reward = 0.0
                 env_data.state.code_is_correct = False
         except Exception as e:
+            print(f"[Tool Agent] Code execution error: {e}")
             code_execution_output = f"error: {e}"
             env_data.state.code_extracted_answer = code_execution_output
             self.agent_reward = -1

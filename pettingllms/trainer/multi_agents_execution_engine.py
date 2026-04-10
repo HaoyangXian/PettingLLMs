@@ -404,6 +404,14 @@ class MultiAgentsExecutionEngine:
                 
                 current_agent.update_from_model(response)
 
+                # if self.mode == "validate":
+                #     agent_prompt = agent_output['prompt']
+                #     print(f"\n{'='*60}")
+                #     print(f"[Rollout {rollout_idx}] Turn {turn_idx+1} | Agent: {agent_name}")
+                #     print(f"[Prompt] {agent_prompt[-1] if isinstance(agent_prompt, list) else agent_prompt}")
+                #     print(f"[Response] {response}")
+                #     print(f"{'='*60}\n")
+
                 try:
                     # Deterministic worker assignment based on rollout_idx
                     env_worker_id = rollout_idx % self.num_workers
@@ -946,7 +954,7 @@ class MultiAgentsExecutionEngine:
                     rollout_result = await completed_task
         
                     for policy_name, policy_data in rollout_result.items():
-                        #print(policy_data)
+                        # print(policy_data)
                         if policy_data.batch is not None:  
                             if aggregated_results[policy_name].batch is None:
                                 aggregated_results[policy_name] = policy_data
@@ -962,6 +970,7 @@ class MultiAgentsExecutionEngine:
                     task_pbar.update(1)
                     task_pbar.set_description(f"Rollouts ({completed_count}/{len(tasks)})")
                 except Exception as e:
+                    print(f"[ERROR] A rollout task failed with error: {e}")
                     failed_count += 1
                     task_pbar.update(1)
                     task_pbar.set_description(f"Rollouts ({completed_count}/{len(tasks)}, {failed_count} failed)")

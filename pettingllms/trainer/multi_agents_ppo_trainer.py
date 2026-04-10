@@ -229,6 +229,20 @@ class MultiAgentsPPOTrainer:
                 agent_lora_mapping=self.agent_lora_mapping,
                 use_lora_for_generation=self.use_lora_for_generation,
             )
+        elif workflow_type == "filtered":  # 只训练其中部分agent，其他agent不更新参数（但仍参与生成和环境交互）
+            colorful_print("Initializing MultiAgentsExecutionEngineFiltered (selective training)", "cyan")
+            from pettingllms.trainer.multi_agents_execution_engine_filtered import MultiAgentsExecutionEngineFiltered
+            self.agent_execution_engine = MultiAgentsExecutionEngineFiltered(
+                config=self.config,
+                ppo_trainer_config_dict=self.ppo_trainer_config_dict,
+                tokenizer_dict=self.tokenizer_dict,
+                processor_dict=self.processor_dict,
+                server_address_dict=self.server_address_dict,
+                agent_policy_mapping=self.agent_policy_mapping,
+                lora_differ_mode=self.lora_differ_mode,
+                agent_lora_mapping=self.agent_lora_mapping,
+                use_lora_for_generation=self.use_lora_for_generation,
+            )
         else:
             colorful_print("Initializing MultiAgentsExecutionEngine (turn-based)", "cyan")
             self.agent_execution_engine = MultiAgentsExecutionEngine(
@@ -571,6 +585,8 @@ class MultiAgentsPPOTrainer:
             self.global_steps = 0
 
         self.total_training_steps = self.config.training.total_training_steps
+        save_freq = getattr(self.config.training, 'save_freq', -1)
+        colorful_print(f"Training config: total_steps={self.total_training_steps}, val_freq={self.config.training.val_freq}, save_freq={save_freq}", "cyan")
         progress_bar = tqdm(range(self.total_training_steps), desc="Training Progress", position=0, leave=True)
         self.max_steps_duration = 0
         
@@ -750,6 +766,13 @@ class MultiAgentsPPOTrainer:
                     if "/success_rate" in key and "/agent_" in key:
                         agent_name = key.split("/agent_")[1].split("/")[0]
                         agent_summary[agent_name] = value
+
+            # Periodic checkpoint saving based on save_freq
+            save_freq = getattr(self.config.training, 'save_freq', -1)
+            is_last_step = (self.global_steps + 1) >= self.total_training_steps
+            if save_freq > 0 and self.global_steps != 0 and (self.global_steps % save_freq == 0 or is_last_step):
+                self._save_checkpoint_periodic()
+
             self.global_steps += 1
             for ppo_trainer in self.ppo_trainer_dict.values():
                 ppo_trainer.global_steps = self.global_steps
@@ -791,6 +814,44 @@ class MultiAgentsPPOTrainer:
                 return
         
         progress_bar.close()
+
+    def _save_checkpoint_periodic(self):
+        """
+        Periodically save checkpoint regardless of validation performance.
+        Controlled by training.save_freq config.
+        """
+        if_save = getattr(self.config.training, 'if_save', True)
+        if not if_save:
+            return
+
+        colorful_print(f"Periodic checkpoint saving at step {self.global_steps}...", "green")
+
+        save_base = self.config.specialization != "lora"
+        spec = self.config.specialization
+        save_jobs = []
+
+        if spec == "prompt":
+            for _, trainer in self.ppo_trainer_dict.items():
+                save_jobs.append(("shared_model", trainer))
+        elif spec == "lora":
+            for agent_name, policy_name in self.agent_policy_mapping.items():
+                trainer = self.ppo_trainer_dict[policy_name]
+                save_jobs.append((agent_name, trainer))
+        elif spec == "full":
+            num_base_models = len(self.config.base_models) if hasattr(self.config, "base_models") else 0
+            if num_base_models == 1:
+                for agent_name, policy_name in self.agent_policy_mapping.items():
+                    trainer = self.ppo_trainer_dict[policy_name]
+                    save_jobs.append((agent_name, trainer))
+            else:
+                for model_name, trainer in self.ppo_trainer_dict.items():
+                    save_jobs.append((model_name, trainer))
+        else:
+            for model_name, trainer in self.ppo_trainer_dict.items():
+                save_jobs.append((model_name, trainer))
+
+        for target_name, trainer in save_jobs:
+            trainer._save_checkpoint(save_base=save_base)
 
     def _save_best_checkpoint(self, env_success_rate):
         """

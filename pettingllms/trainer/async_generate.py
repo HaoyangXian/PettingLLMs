@@ -192,7 +192,7 @@ async def submit_completions(
     **kwargs
 ):
     last_exception = None
-    
+    # logger.warning(f"Submitting completion, {address=}, {model=}")
     for attempt in range(max_retries):
         try:
             result = await poll_completions_openai(
@@ -202,9 +202,11 @@ async def submit_completions(
                 timeout=timeout,
                 **kwargs
             )
+            # logger.warning(f'{result=}')
             return result
             
         except Exception as e:
+            logger.error(e)
             last_exception = e
             # Proactively reset loop-bound resources on transient loop/session errors
             transient_msg = str(e)

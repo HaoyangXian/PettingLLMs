@@ -104,6 +104,7 @@ class ReasoningAgent(Agent):
         is_correct = False
         
         if extracted_answer is not None and ground_truth_answer is not None:
+            # print(f"[Reasoning Agent] Extracted answer: {extracted_answer}, Ground truth answer: {ground_truth_answer}")
             
             is_correct =verify(extracted_answer, parse(ground_truth_answer))
             env_data.state.reasoning_is_correct = is_correct

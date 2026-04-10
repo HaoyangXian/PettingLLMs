@@ -1,7 +1,20 @@
 """Ray initialization utilities"""
 import os
 import json
+import socket
 import ray
+
+
+def _find_free_port(start=6379, end=6500):
+    """Find a free TCP port in [start, end)."""
+    for port in range(start, end):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"No free port found in range [{start}, {end})")
 
 
 def init_ray_with_temp_dirs(config=None, n_gpus_per_node=None):
@@ -45,7 +58,9 @@ def init_ray_with_temp_dirs(config=None, n_gpus_per_node=None):
         available_gpu_count = len(cuda_visible_devices.split(','))
         n_gpus_per_node = min(n_gpus_per_node, available_gpu_count)
     
-    print(f"Initializing Ray with {n_gpus_per_node} GPUs")
+    free_port = _find_free_port()
+    os.environ["RAY_PORT"] = str(free_port)
+    print(f"Initializing Ray with {n_gpus_per_node} GPUs on port {free_port}")
     ray.init(
         num_gpus=n_gpus_per_node,
         runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN"}},
