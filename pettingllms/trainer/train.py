@@ -24,6 +24,70 @@ from pettingllms.utils.ray_utils import init_ray_with_temp_dirs
 install_cleanup_hooks()
 
 
+def _resolve_agent_roles(config):
+    """
+    Resolve agent_roles from config. Checks both
+    config.multi_agent_interaction.agent_roles and config.agent_roles.
+    Returns a list of role strings or None.
+    """
+    roles = None
+    if hasattr(config, 'multi_agent_interaction'):
+        roles = getattr(config.multi_agent_interaction, 'agent_roles', None)
+    if roles is None and hasattr(config, 'agent_roles'):
+        roles = config.agent_roles
+    if roles is not None:
+        roles = list(roles) if not isinstance(roles, list) else roles
+    return roles
+
+
+def _auto_generate_agent_configs(config, agent_roles):
+    """
+    Auto-generate agent_policy_configs.agent_configs from a list of agent role names.
+
+    Each role gets default LLM settings (train/val). This allows the new simplified
+    config format where users only specify agent_roles instead of full agent_configs.
+    """
+    from omegaconf import OmegaConf
+    OmegaConf.set_struct(config, False)
+
+    if not hasattr(config, 'agent_policy_configs'):
+        config.agent_policy_configs = OmegaConf.create({})
+    if not hasattr(config.agent_policy_configs, 'agent_configs'):
+        config.agent_policy_configs.agent_configs = {}
+
+    default_train_llm = {
+        "enable_thinking": False,
+        "temperature": 1.0,
+        "top_p": 0.9,
+        "top_k": 20,
+        "min_p": 0.0,
+    }
+    default_val_llm = {
+        "enable_thinking": False,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+    }
+
+    for idx, role_spec in enumerate(agent_roles):
+        if isinstance(role_spec, str):
+            agent_name = role_spec
+        elif isinstance(role_spec, dict):
+            agent_name = role_spec.get("name", role_spec.get("agent_name", f"agent_{idx}"))
+        else:
+            agent_name = str(role_spec)
+
+        config.agent_policy_configs.agent_configs[f"agent_{idx}"] = {
+            "name": agent_name,
+            "policy_name": "shared_model",
+            "train_llm_config": dict(default_train_llm),
+            "val_llm_config": dict(default_val_llm),
+        }
+
+    OmegaConf.set_struct(config, True)
+
+
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
 def main(config: DictConfig):   
     OmegaConf.to_yaml(config)
@@ -52,6 +116,13 @@ def train_multi_agents(config):
     from verl.utils import hf_tokenizer, hf_processor
     from pettingllms.verl.ray_trainer import ResourcePoolManager, Role
     from copy import deepcopy
+
+    # Auto-generate agent_policy_configs from agent_roles if needed
+    agent_roles = _resolve_agent_roles(config)
+    if agent_roles and (not hasattr(config, 'agent_policy_configs') or not config.agent_policy_configs.get('agent_configs')):
+        _auto_generate_agent_configs(config, agent_roles)
+        print(f"Auto-generated agent_configs from agent_roles: {agent_roles}")
+
     # Build agent_policy_mapping for validation
     agent_policy_mapping = {}
     for agent_key, agent_config in config.agent_policy_configs.agent_configs.items():

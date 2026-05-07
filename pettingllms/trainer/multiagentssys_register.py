@@ -76,6 +76,12 @@ AGENT_CLASSES = {
     # PyChecker agents
     "pychecker_agent": safe_import("pettingllms.multi_agent_env.pychecker_rl.agents.pychecker_agent", "PyCheckerAgent"),
     "gen_tb_agent": safe_import("pettingllms.multi_agent_env.pychecker_rl.agents.gen_tb_agent", "GenTBAgent"),
+
+    # Pluggable math agents (from AgentDropout-inspired roles)
+    "MathSolver": safe_import("pettingllms.multi_agent_env.math.agents.pluggable_math_agents", "MathSolverAgent"),
+    "MathematicalAnalyst": safe_import("pettingllms.multi_agent_env.math.agents.pluggable_math_agents", "MathematicalAnalystAgent"),
+    "ProgrammingExpert": safe_import("pettingllms.multi_agent_env.math.agents.pluggable_math_agents", "ProgrammingExpertAgent"),
+    "Inspector": safe_import("pettingllms.multi_agent_env.math.agents.pluggable_math_agents", "InspectorAgent"),
 }
 
 # ============================================================================

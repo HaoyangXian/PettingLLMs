@@ -14,6 +14,7 @@ import torch
 import numpy as np
 from pettingllms.trainer.multiagentssys_register import     ENV_CLASS_MAPPING,ENV_BATCH_CLASS_MAPPING,ENV_WORKER_CLASS_MAPPING,AGENT_CLASS_MAPPING
 AGENT_CLASSES = AGENT_CLASS_MAPPING  # Backward compatibility
+from pettingllms.multi_agent_env.agent_registry import AgentRegistry
 from functools import partial
 import multiprocessing
 from pettingllms.utils.performance import create_timer
@@ -53,12 +54,81 @@ class MultiAgentsExecutionEngine:
         """从 config 中读取常用训练/交互参数，缺失时使用默认值。"""
         self.max_prompt_length = getattr(self.config.training, 'max_prompt_length', 1024)
         self.max_response_length = getattr(self.config.training, 'max_response_length', 1024)
-        self.turn_order = self.config.multi_agent_interaction.turn_order
+        self.turn_order = list(self.config.multi_agent_interaction.turn_order)
+
+        # Auto-fill turn_order from agent_roles if empty
+        if not self.turn_order:
+            agent_roles = getattr(self.config.multi_agent_interaction, 'agent_roles', None)
+            if agent_roles:
+                self.turn_order = list(agent_roles)
+                print(f"Auto-filled turn_order from agent_roles: {self.turn_order}")
+
         self.num_interacting_agents = len(self.turn_order)  # Computed from turn_order
         self.parallel = getattr(self.config.multi_agent_interaction, 'parallel', False)
         self.generate_timeout = getattr(self.config.training, 'generate_timeout', 300.0)
         # Multi-modal support configuration
         self.enable_multimodal = getattr(self.config.training, 'enable_multimodal', False)
+
+    def _resolve_agent_class(self, agent_name: str):
+        """
+        Resolve an agent class by name.
+
+        Priority order:
+          1. AGENT_CLASS_MAPPING (hardcoded mapping, backward compat)
+          2. AgentRegistry (pluggable agents registered via decorator)
+
+        Raises ValueError if not found in either.
+        """
+        # Priority 1: Hardcoded mapping
+        agent_cls = AGENT_CLASS_MAPPING.get(agent_name)
+
+        # Priority 2: AgentRegistry (pluggable agents)
+        if agent_cls is None:
+            agent_cls = AgentRegistry.get(agent_name)
+
+        if agent_cls is None:
+            raise ValueError(
+                f"Agent '{agent_name}' not found in AGENT_CLASS_MAPPING or AgentRegistry. "
+                f"Available in mapping: {list(AGENT_CLASS_MAPPING.keys())}. "
+                f"Available in registry: {AgentRegistry.keys()}. "
+                f"If using custom agents, import their module before training."
+            )
+        return agent_cls
+
+    def _import_agent_modules(self):
+        """
+        Import agent modules specified in config.
+
+        Config can specify:
+          agent_module_paths: ["/path/to/custom_agents.py", "my_package.agents"]
+          agent_module_imports: ["pettingllms.multi_agent_env.math.agents.pluggable_math_agents"]
+
+        These are imported BEFORE agent class resolution, so custom agents
+        get registered and become available for use in turn_order.
+        """
+        # Check for agent_module_paths in multi_agent_interaction config
+        module_specs = []
+        if hasattr(self.config, 'multi_agent_interaction'):
+            mia = self.config.multi_agent_interaction
+            module_specs.extend(getattr(mia, 'agent_module_paths', []) or [])
+            module_specs.extend(getattr(mia, 'agent_module_imports', []) or [])
+
+        # Auto-import pluggable math agents when math_env is used
+        if self.env_name == "math_env" and not module_specs:
+            try:
+                AgentRegistry.register_module(
+                    "pettingllms.multi_agent_env.math.agents.pluggable_math_agents"
+                )
+            except Exception:
+                pass  # Module may not exist yet
+
+        for spec in module_specs:
+            try:
+                new_agents = AgentRegistry.register_module(spec)
+                if new_agents:
+                    print(f"Imported agent module '{spec}': newly registered {new_agents}")
+            except Exception as e:
+                print(f"Warning: Failed to import agent module '{spec}': {e}")
           
         
     def __init__(
@@ -108,10 +178,42 @@ class MultiAgentsExecutionEngine:
         self.experiment_name = self.config.training.experiment_name
         self.env_name = env_name
         self.env_class = ENV_CLASS_MAPPING[env_name]
-        self.agent_class_list = [AGENT_CLASSES[agent_name] for agent_name in self.turn_order]
+
+        # Import agent modules specified in config (before resolving agent classes)
+        self._import_agent_modules()
+
+        # Resolve agent classes using both hardcoded mapping and pluggable registry
+        self.agent_class_list = [self._resolve_agent_class(agent_name) for agent_name in self.turn_order]
         #self.agent_class_list = [AGENT_WORKER_CLASS_MAPPING[agent_name] for agent_name in self.turn_order]
         self.agent_configs_raw = self.config.agent_policy_configs.agent_configs
         self.agent_config_dict = {}
+
+        # Support simplified config format: agent_roles list
+        # If agent_roles is provided, auto-generate agent_configs from it
+        agent_roles = getattr(self.config.multi_agent_interaction, 'agent_roles', None)
+        if agent_roles is None and hasattr(self.config, 'agent_roles'):
+            agent_roles = self.config.agent_roles
+
+        if agent_roles and not hasattr(self.config.agent_policy_configs, 'agent_configs'):
+            from omegaconf import OmegaConf
+            OmegaConf.set_struct(self.config, False)
+            self.config.agent_policy_configs.agent_configs = {}
+            for idx, role_spec in enumerate(agent_roles):
+                if isinstance(role_spec, str):
+                    role_name = role_spec
+                    agent_name = role_name
+                else:
+                    role_name = role_spec.get("role", role_spec.get("name", f"agent_{idx}"))
+                    agent_name = role_spec.get("name", role_spec.get("role", f"agent_{idx}"))
+                self.config.agent_policy_configs.agent_configs[f"agent_{idx}"] = {
+                    "name": agent_name,
+                    "policy_name": "shared_model",
+                    "train_llm_config": {"enable_thinking": False, "temperature": 1.0, "top_p": 0.9, "top_k": 20, "min_p": 0.0},
+                    "val_llm_config": {"enable_thinking": False, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+                }
+            OmegaConf.set_struct(self.config, True)
+            self.agent_configs_raw = self.config.agent_policy_configs.agent_configs
+
         for agent_key, agent_config in self.agent_configs_raw.items():
             agent_name = agent_config.name
             self.agent_config_dict[agent_name] = agent_config
